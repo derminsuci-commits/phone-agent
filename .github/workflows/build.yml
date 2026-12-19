@@ -1,0 +1,303 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/phoneagent app/src/main/res/xml app/src/main/res/values
+          printf 'android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2g\n' > gradle.properties
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "PhoneAgent"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.example.phoneagent"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.example.phoneagent"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <queries><intent><action android:name="android.speech.RecognitionService"/></intent><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
+              <application android:label="Phone Agent" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+                  </activity>
+                  <service android:name=".AgentService" android:exported="false" android:label="Phone Agent"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility_config"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:notificationTimeout="100"
+              android:description="@string/app_name"/>
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources><string name="app_name">Phone Agent</string></resources>
+          EOF
+          cat > app/src/main/java/com/example/phoneagent/AgentService.kt <<'EOF'
+          package com.example.phoneagent
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Path
+          import android.graphics.Rect
+          import android.os.Bundle
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          class AgentService : AccessibilityService() {
+              companion object { var inst: AgentService? = null }
+              private var nodes = listOf<AccessibilityNodeInfo>()
+
+              override fun onServiceConnected() { inst = this }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+              override fun onDestroy() { inst = null; super.onDestroy() }
+
+              fun dump(): String {
+                  val root = rootInActiveWindow ?: return "[]"
+                  val list = mutableListOf<AccessibilityNodeInfo>()
+                  val arr = JSONArray()
+                  fun walk(n: AccessibilityNodeInfo) {
+                      val t = n.text?.toString() ?: ""
+                      val d = n.contentDescription?.toString() ?: ""
+                      if (n.isVisibleToUser && (t.isNotEmpty() || d.isNotEmpty() || n.isClickable || n.isEditable)) {
+                          list.add(n)
+                          arr.put(JSONObject().put("i", list.size - 1).put("text", t.take(80)).put("desc", d.take(80))
+                              .put("click", n.isClickable).put("edit", n.isEditable))
+                      }
+                      for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it) }
+                  }
+                  walk(root)
+                  nodes = list
+                  return arr.toString()
+              }
+
+              fun tap(i: Int): Boolean {
+                  val start = nodes.getOrNull(i) ?: return false
+                  var n: AccessibilityNodeInfo? = start
+                  while (n != null && !n.isClickable) n = n.parent
+                  if (n != null && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                  val r = Rect(); start.getBoundsInScreen(r)
+                  val p = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
+                  return dispatchGesture(GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, 60)).build(), null, null)
+              }
+
+              fun type(i: Int, text: String): Boolean {
+                  val n = nodes.getOrNull(i) ?: return false
+                  n.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                  val b = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+                  return n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b)
+              }
+
+              fun scroll(forward: Boolean): Boolean {
+                  val root = rootInActiveWindow ?: return false
+                  fun find(n: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                      if (n.isScrollable) return n
+                      for (i in 0 until n.childCount) n.getChild(i)?.let { c -> find(c)?.let { return it } }
+                      return null
+                  }
+                  val s = find(root) ?: return false
+                  return s.performAction(if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
+              }
+
+              fun back() = performGlobalAction(GLOBAL_ACTION_BACK)
+              fun home() = performGlobalAction(GLOBAL_ACTION_HOME)
+          }
+          EOF
+          cat > app/src/main/java/com/example/phoneagent/Agent.kt <<'EOF'
+          package com.example.phoneagent
+
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          class Agent(private val ctx: Context, private val key: String, private val log: (String) -> Unit) {
+              private val system = """You control an Android phone through accessibility. The user gives a task (maybe in Bangla).
+          Each turn you get the visible screen as JSON items (i, text, desc, click, edit). Reply with ONE JSON object only:
+          {"action":"open_app","text":"App name"} | {"action":"dial","text":"number"} | {"action":"tap","index":N} |
+          {"action":"type","index":N,"text":"..."} | {"action":"scroll","forward":true} | {"action":"back"} | {"action":"home"} |
+          {"action":"done","text":"short reply to user in the user's language"}
+          Never do payments, deletions or sending messages unless the user clearly asked for exactly that. Use done when finished or if impossible."""
+
+              fun run(task: String) {
+                  val svc = AgentService.inst
+                  if (svc == null) { log("Accessibility চালু করুন"); return }
+                  val msgs = JSONArray()
+                  msgs.put(JSONObject().put("role", "user").put("content", "Task: $task\nScreen: ${svc.dump()}"))
+                  repeat(15) {
+                      val reply = try { ask(msgs) } catch (e: Exception) { log("Error: ${e.message}"); return }
+                      msgs.put(JSONObject().put("role", "assistant").put("content", reply))
+                      val a = try { JSONObject(reply.substring(reply.indexOf('{'), reply.lastIndexOf('}') + 1)) }
+                              catch (e: Exception) { log("বুঝতে পারিনি: $reply"); return }
+                      log("→ ${a.optString("action")} ${a.optString("text")}")
+                      when (a.optString("action")) {
+                          "done" -> { log(a.optString("text", "শেষ")); return }
+                          "open_app" -> open(a.optString("text"))
+                          "dial" -> ctx.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + a.optString("text"))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          "tap" -> svc.tap(a.optInt("index"))
+                          "type" -> svc.type(a.optInt("index"), a.optString("text"))
+                          "scroll" -> svc.scroll(a.optBoolean("forward", true))
+                          "back" -> svc.back()
+                          "home" -> svc.home()
+                      }
+                      Thread.sleep(1500)
+                      msgs.put(JSONObject().put("role", "user").put("content", "Screen: ${svc.dump()}"))
+                  }
+                  log("১৫ ধাপে শেষ হয়নি")
+              }
+
+              private fun open(name: String) {
+                  val pm = ctx.packageManager
+                  val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val m = pm.queryIntentActivities(i, 0).firstOrNull { it.loadLabel(pm).toString().contains(name, true) } ?: run { log("অ্যাপ পাইনি: $name"); return }
+                  ctx.startActivity(pm.getLaunchIntentForPackage(m.activityInfo.packageName)!!.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+              }
+
+              private fun ask(msgs: JSONArray): String {
+                  val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"; c.doOutput = true
+                  c.setRequestProperty("x-api-key", key); c.setRequestProperty("anthropic-version", "2023-06-01")
+                  c.setRequestProperty("content-type", "application/json")
+                  val body = JSONObject().put("model", "claude-sonnet-4-6").put("max_tokens", 300).put("system", system).put("messages", msgs)
+                  c.outputStream.use { it.write(body.toString().toByteArray()) }
+                  val txt = (if (c.responseCode < 400) c.inputStream else c.errorStream).bufferedReader().readText()
+                  if (c.responseCode >= 400) throw Exception(txt.take(200))
+                  return JSONObject(txt).getJSONArray("content").getJSONObject(0).getString("text")
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/phoneagent/MainActivity.kt <<'EOF'
+          package com.example.phoneagent
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var cmd: EditText
+              private lateinit var key: EditText
+              private var recognizer: SpeechRecognizer? = null
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val prefs = getSharedPreferences("p", MODE_PRIVATE)
+                  val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 60, 40, 40) }
+                  key = EditText(this).apply { hint = "Claude API key"; setText(prefs.getString("key", "")) }
+                  cmd = EditText(this).apply { hint = "কী করতে হবে?" }
+                  status = TextView(this)
+                  val acc = Button(this).apply { text = "1. Accessibility চালু করুন"; setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } }
+                  val mic = Button(this).apply { text = "🎤 বলুন"; setOnClickListener { startVoice() } }
+                  val run = Button(this).apply { text = "▶ চালান"; setOnClickListener { runTask() } }
+                  listOf(acc, key, cmd, mic, run, status).forEach { l.addView(it) }
+                  setContentView(ScrollView(this).apply { addView(l) })
+              }
+
+              private fun runTask() {
+                  getSharedPreferences("p", MODE_PRIVATE).edit().putString("key", key.text.toString()).apply()
+                  val task = cmd.text.toString()
+                  if (task.isBlank()) return
+                  status.text = ""
+                  val k = key.text.toString().trim()
+                  Thread { Agent(applicationContext, k) { m -> runOnUiThread { status.append(m + "\n") } }.run(task) }.start()
+              }
+
+              private fun startVoice() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
+                  }
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      status.text = "এই ফোনে Google voice service নেই। Google অ্যাপ আপডেট করুন, অথবা টাইপ করুন।"; return
+                  }
+                  recognizer?.destroy()
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+                  recognizer!!.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(p: Bundle?) { status.text = "শুনছি... বলুন" }
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(v: Float) {}
+                      override fun onBufferReceived(b: ByteArray?) {}
+                      override fun onEndOfSpeech() { status.text = "বুঝছি..." }
+                      override fun onPartialResults(p: Bundle?) {}
+                      override fun onEvent(t: Int, p: Bundle?) {}
+                      override fun onError(e: Int) { status.text = "Voice error কোড: $e (7=কিছু বোঝেনি, 9=পারমিশন নেই, 5/11=Google service সমস্যা, 12/13=ভাষা সাপোর্ট নেই)" }
+                      override fun onResults(r: Bundle?) {
+                          val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                          if (t.isBlank()) { status.text = "কিছু শুনতে পাইনি"; return }
+                          cmd.setText(t); runTask()
+                      }
+                  })
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "bn-BD")
+                  recognizer!!.startListening(i)
+              }
+
+              override fun onRequestPermissionsResult(c: Int, p: Array<out String>, g: IntArray) {
+                  super.onRequestPermissionsResult(c, p, g)
+                  if (c == 2 && g.isNotEmpty() && g[0] == PackageManager.PERMISSION_GRANTED) startVoice()
+                  else status.text = "মাইক্রোফোন পারমিশন দিন (Settings > Apps > Phone Agent > Permissions)"
+              }
+
+              override fun onDestroy() { recognizer?.destroy(); super.onDestroy() }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhoneAgent-APK
+          path: app/build/outputs/apk/debug/*.apk
